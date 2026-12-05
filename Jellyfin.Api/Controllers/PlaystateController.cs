@@ -251,6 +251,9 @@ public class PlaystateController : BaseJellyfinApiController
         _logger.LogDebug("ReportPlaybackStopped PlaySessionId: {0}", playbackStopInfo.PlaySessionId ?? string.Empty);
         if (!string.IsNullOrWhiteSpace(playbackStopInfo.PlaySessionId))
         {
+            // Unregistering first makes the kill below a no-op for this consumer, so a job that
+            // other clients still share survives this client stopping playback.
+            _transcodeManager.UnregisterTranscodingConsumer(User.GetDeviceId(), playbackStopInfo.PlaySessionId);
             await _transcodeManager.KillTranscodingJobs(User.GetDeviceId()!, playbackStopInfo.PlaySessionId, s => true).ConfigureAwait(false);
         }
 
@@ -467,6 +470,9 @@ public class PlaystateController : BaseJellyfinApiController
         _logger.LogDebug("ReportPlaybackStopped PlaySessionId: {0}", playbackStopInfo.PlaySessionId ?? string.Empty);
         if (!string.IsNullOrWhiteSpace(playbackStopInfo.PlaySessionId))
         {
+            // Unregistering first makes the kill below a no-op for this consumer, so a job that
+            // other clients still share survives this client stopping playback.
+            _transcodeManager.UnregisterTranscodingConsumer(User.GetDeviceId(), playbackStopInfo.PlaySessionId);
             await _transcodeManager.KillTranscodingJobs(User.GetDeviceId()!, playbackStopInfo.PlaySessionId, s => true).ConfigureAwait(false);
         }
 

@@ -33,6 +33,11 @@ namespace Emby.Server.Implementations.SyncPlay
         internal const long DefaultGroupWaitTimeout = 30000;
 
         /// <summary>
+        /// The default value of <see cref="MaxPlaybackOffset"/>, in milliseconds.
+        /// </summary>
+        internal const long DefaultMaxPlaybackOffsetMilliseconds = 500;
+
+        /// <summary>
         /// The logger.
         /// </summary>
         private readonly ILogger<Group> _logger;
@@ -122,7 +127,14 @@ namespace Emby.Server.Implementations.SyncPlay
         /// Gets the maximum offset error accepted for position reported by clients, in milliseconds.
         /// </summary>
         /// <value>The maximum offset error.</value>
-        public long MaxPlaybackOffset { get; } = 500;
+        public long MaxPlaybackOffset { get; } = DefaultMaxPlaybackOffsetMilliseconds;
+
+        /// <summary>
+        /// Gets the maximum subtitle resync drift, in ticks, that the server publishes.
+        /// Derived from <see cref="MaxPlaybackOffset"/>, which is expressed in milliseconds.
+        /// </summary>
+        /// <value>The maximum subtitle resync drift, in ticks.</value>
+        public long MaxSubtitleResyncTicks { get; } = TimeSpan.FromMilliseconds(DefaultMaxPlaybackOffsetMilliseconds).Ticks;
 
         /// <summary>
         /// Gets the maximum time, in milliseconds, the group waits for its members to report ready.
@@ -471,6 +483,18 @@ namespace Emby.Server.Implementations.SyncPlay
                 PositionTicks,
                 DateTime.UtcNow);
         }
+
+        /// <summary>
+        /// Clamps a subtitle resync drift so that a member whose subtitles drifted far from the
+        /// group reference is not moved by the full drift. The correction stays within the
+        /// tolerated drift window (<see cref="MaxSubtitleResyncTicks"/>) because the server only publishes
+        /// a relative offset for clients to add to the subtitle offset the user chose manually; it
+        /// never computes or pushes an absolute subtitle position.
+        /// </summary>
+        /// <param name="driftTicks">The measured drift, in ticks, between the member and the group reference.</param>
+        /// <returns>The clamped, relative resync offset in ticks.</returns>
+        public long ClampSubtitleResyncTicks(long driftTicks)
+            => Math.Clamp(driftTicks, -MaxSubtitleResyncTicks, MaxSubtitleResyncTicks);
 
         /// <inheritdoc />
         public long SanitizePositionTicks(long? positionTicks)

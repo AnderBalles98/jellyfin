@@ -103,11 +103,14 @@ public class HlsSegmentController : BaseJellyfinApiController
     [HttpDelete("Videos/ActiveEncodings")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    public ActionResult StopEncodingProcess(
+    public async Task<ActionResult> StopEncodingProcess(
         [FromQuery, Required] string deviceId,
         [FromQuery, Required] string playSessionId)
     {
-        _transcodeManager.KillTranscodingJobs(deviceId, playSessionId, _ => true);
+        // Unregistering first makes the kill below a no-op for this consumer, so a job that other
+        // clients still share survives this client leaving.
+        _transcodeManager.UnregisterTranscodingConsumer(deviceId, playSessionId);
+        await _transcodeManager.KillTranscodingJobs(deviceId, playSessionId, _ => true).ConfigureAwait(false);
         return NoContent();
     }
 

@@ -46,6 +46,11 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
     private readonly IAttachmentExtractor _attachmentExtractor;
 
     private readonly List<TranscodingJob> _activeTranscodingJobs = new();
+
+    // Maps each registered consumer (device id + play session id) to the transcoding job it is
+    // being served by, so that stopping one client only unsubscribes it instead of killing a job
+    // that other clients may still be using.
+    private readonly Dictionary<ConsumerKey, TranscodingJob> _transcodingConsumers = new();
     private readonly AsyncKeyedLocker<string> _transcodingLocks = new(o =>
     {
         o.PoolSize = 20;
@@ -97,11 +102,29 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Resolves the job either by the play session id of the job's creator or, when no active job
+    /// matches directly, by the play session id of a registered consumer.
+    /// </remarks>
     public TranscodingJob? GetTranscodingJob(string playSessionId)
     {
         lock (_activeTranscodingJobs)
         {
-            return _activeTranscodingJobs.FirstOrDefault(j => string.Equals(j.PlaySessionId, playSessionId, StringComparison.OrdinalIgnoreCase));
+            var job = _activeTranscodingJobs.FirstOrDefault(j => string.Equals(j.PlaySessionId, playSessionId, StringComparison.OrdinalIgnoreCase));
+            if (job is not null)
+            {
+                return job;
+            }
+
+            foreach (var entry in _transcodingConsumers)
+            {
+                if (string.Equals(entry.Key.PlaySessionId, playSessionId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return entry.Value;
+                }
+            }
+
+            return null;
         }
     }
 
@@ -197,11 +220,58 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
 
         lock (_activeTranscodingJobs)
         {
+            if (!string.IsNullOrWhiteSpace(playSessionId))
+            {
+                // A shared job is referenced by its consumers, each registered under the device id
+                // and play session id of the client it serves. Unsubscribe the stopping client and
+                // only terminate the process once the last consumer has left; jobs without any
+                // registered consumer keep the legacy whole-job kill semantics. Match on the
+                // consumer key, never on the job's PlaySessionId: a shared job keeps the identity
+                // of its original starter, while every consumer has its own identity.
+                var consumerKeys = _transcodingConsumers
+                    .Where(entry => string.Equals(playSessionId, entry.Key.PlaySessionId, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(deviceId, entry.Key.DeviceId, StringComparison.OrdinalIgnoreCase))
+                    .Select(entry => entry.Key)
+                    .ToList();
+
+                foreach (var key in consumerKeys)
+                {
+                    var job = _transcodingConsumers[key];
+                    _transcodingConsumers.Remove(key);
+
+                    // Only the last consumer may terminate the job. Decrementing here would make a
+                    // job whose segment requests never ended (or that a client abandoned) immortal,
+                    // so consumer teardown accepts the count reaching zero before OnTranscodeEndRequest
+                    // runs.
+                    if (job.DecrementActiveRequestCount() <= 0)
+                    {
+                        jobs.Add(job);
+                    }
+                }
+
+                if (consumerKeys.Count > 0)
+                {
+                    return Task.WhenAll(GetKillJobs());
+                }
+            }
+
             // This is really only needed for HLS.
             // Progressive streams can stop on their own reliably.
-            jobs.AddRange(_activeTranscodingJobs.Where(j => string.IsNullOrWhiteSpace(playSessionId)
+            var unsharedJobs = _activeTranscodingJobs.Where(j => string.IsNullOrWhiteSpace(playSessionId)
                 ? string.Equals(deviceId, j.DeviceId, StringComparison.OrdinalIgnoreCase)
-                : string.Equals(playSessionId, j.PlaySessionId, StringComparison.OrdinalIgnoreCase)));
+                : string.Equals(playSessionId, j.PlaySessionId, StringComparison.OrdinalIgnoreCase))
+                // Consumers still registered on a job mean other clients are watching it, which the
+                // consumer bookkeeping above has already accounted for.
+                .Where(j => !HasConsumers(j))
+                .ToList();
+
+            // Jobs already torn down by consumer bookkeeping must not be queued for a second kill.
+            jobs.AddRange(unsharedJobs.Where(j => !jobs.Contains(j)));
+
+            foreach (var job in unsharedJobs)
+            {
+                RemoveConsumersOfJob(job);
+            }
         }
 
         return Task.WhenAll(GetKillJobs());
@@ -219,11 +289,23 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
     {
         job.DisposeKillTimer();
 
+        // A shared job that still has registered consumers must survive: the client that triggered
+        // this kill has already been unsubscribed, and every other consumer keeps watching.
+        lock (_activeTranscodingJobs)
+        {
+            if (job.ActiveRequestCount > 0)
+            {
+                _logger.LogDebug("KillTranscodingJob - JobId {0} PlaySessionId {1} still has {2} consumer(s); leaving the transcode running", job.Id, job.PlaySessionId, job.ActiveRequestCount);
+                return;
+            }
+        }
+
         _logger.LogDebug("KillTranscodingJob - JobId {0} PlaySessionId {1}. Killing transcoding", job.Id, job.PlaySessionId);
 
         lock (_activeTranscodingJobs)
         {
             _activeTranscodingJobs.Remove(job);
+            RemoveConsumersOfJob(job);
 
             if (job.CancellationTokenSource?.IsCancellationRequested == false)
             {
@@ -603,6 +685,13 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
 
             _activeTranscodingJobs.Add(job);
 
+            // The client that started the transcode is its first consumer, so a shared job can be
+            // torn down per-consumer once every client has stopped.
+            if (!string.IsNullOrWhiteSpace(playSessionId))
+            {
+                _transcodingConsumers[new ConsumerKey(deviceId, playSessionId)] = job;
+            }
+
             ReportTranscodingProgress(job, state, null, null, null, null, null);
 
             return job;
@@ -612,13 +701,127 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
     /// <inheritdoc />
     public void OnTranscodeEndRequest(TranscodingJob job)
     {
-        var activeRequestCount = job.DecrementActiveRequestCount();
+        int activeRequestCount;
+        lock (_activeTranscodingJobs)
+        {
+            activeRequestCount = job.DecrementActiveRequestCount();
+            UnregisterConsumers(job, job.PlaySessionId);
+        }
+
         _logger.LogDebug("OnTranscodeEndRequest job.ActiveRequestCount={ActiveRequestCount}", activeRequestCount);
         if (activeRequestCount <= 0)
         {
             PingTimer(job, false);
         }
     }
+
+    /// <inheritdoc />
+    public void RegisterTranscodingConsumer(TranscodingJob job, string? deviceId, string? playSessionId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(playSessionId);
+
+        lock (_activeTranscodingJobs)
+        {
+            job.IncrementActiveRequestCount();
+            _transcodingConsumers[new ConsumerKey(deviceId, playSessionId)] = job;
+            _logger.LogDebug("Registered consumer DeviceId {0} PlaySessionId {1} for JobId {2}; ActiveRequestCount={3}", deviceId, playSessionId, job.Id, job.ActiveRequestCount);
+        }
+    }
+
+    /// <inheritdoc />
+    public void UnregisterTranscodingConsumer(string? deviceId, string? playSessionId)
+    {
+        if (string.IsNullOrWhiteSpace(playSessionId))
+        {
+            return;
+        }
+
+        lock (_activeTranscodingJobs)
+        {
+            var keys = _transcodingConsumers
+                .Where(entry => string.Equals(playSessionId, entry.Key.PlaySessionId, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(deviceId, entry.Key.DeviceId, StringComparison.OrdinalIgnoreCase))
+                .Select(entry => entry.Key)
+                .ToList();
+
+            foreach (var key in keys)
+            {
+                _transcodingConsumers.Remove(key);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the identifiers (device id + play session id) of all consumers registered against a
+    /// transcoding job.
+    /// </summary>
+    /// <param name="job">The transcoding job to list the consumers of.</param>
+    /// <returns>The consumer identifiers.</returns>
+    public IEnumerable<(string? DeviceId, string? PlaySessionId)> GetTranscodingConsumers(TranscodingJob job)
+    {
+        lock (_activeTranscodingJobs)
+        {
+            foreach (var (key, value) in _transcodingConsumers)
+            {
+                if (ReferenceEquals(value, job))
+                {
+                    yield return (key.DeviceId, key.PlaySessionId);
+                }
+            }
+        }
+    }
+
+    private void UnregisterConsumers(TranscodingJob job, string? playSessionId)
+    {
+        if (string.IsNullOrWhiteSpace(playSessionId))
+        {
+            return;
+        }
+
+        var keys = _transcodingConsumers
+            .Where(entry => ReferenceEquals(entry.Value, job)
+                && string.Equals(playSessionId, entry.Key.PlaySessionId, StringComparison.OrdinalIgnoreCase))
+            .Select(entry => entry.Key)
+            .ToList();
+
+        foreach (var key in keys)
+        {
+            _transcodingConsumers.Remove(key);
+        }
+    }
+
+    private bool HasConsumers(TranscodingJob job)
+    {
+        foreach (var consumer in _transcodingConsumers)
+        {
+            if (ReferenceEquals(consumer.Value, job))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void RemoveConsumersOfJob(TranscodingJob job)
+    {
+        var keys = _transcodingConsumers
+            .Where(entry => ReferenceEquals(entry.Value, job))
+            .Select(entry => entry.Key)
+            .ToList();
+
+        foreach (var key in keys)
+        {
+            _transcodingConsumers.Remove(key);
+        }
+    }
+
+    /// <summary>
+    /// Identifies one client consuming a transcoding job.
+    /// </summary>
+    /// <param name="DeviceId">The device id of the consuming client.</param>
+    /// <param name="PlaySessionId">The play session id of the consuming client.</param>
+    private sealed record ConsumerKey(string? DeviceId, string? PlaySessionId);
 
     private void OnTranscodeFailedToStart(string path, TranscodingJobType type, StreamState state)
     {
@@ -702,6 +905,10 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
             {
                 job.StopKillTimer();
             }
+            else
+            {
+                _transcodingConsumers[new ConsumerKey(job.DeviceId, job.PlaySessionId)] = job;
+            }
 
             return job;
         }
@@ -751,6 +958,11 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
+        lock (_activeTranscodingJobs)
+        {
+            _transcodingConsumers.Clear();
+        }
+
         _sessionManager.PlaybackProgress -= OnPlaybackProgress;
         _sessionManager.PlaybackStart -= OnPlaybackProgress;
         _transcodingLocks.Dispose();

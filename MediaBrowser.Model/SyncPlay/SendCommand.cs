@@ -16,7 +16,8 @@ namespace MediaBrowser.Model.SyncPlay
         /// <param name="command">The command.</param>
         /// <param name="positionTicks">The position ticks, for commands that require it.</param>
         /// <param name="emittedAt">The UTC time when this command has been emitted.</param>
-        public SendCommand(Guid groupId, Guid playlistItemId, DateTime when, SendCommandType command, long? positionTicks, DateTime emittedAt)
+        /// <param name="relativeSubtitleOffsetTicks">The subtitle resync offset, relative to the offset the user chose on the client, or <see langword="null"/> when the command carries no subtitle resync.</param>
+        public SendCommand(Guid groupId, Guid playlistItemId, DateTime when, SendCommandType command, long? positionTicks, DateTime emittedAt, long? relativeSubtitleOffsetTicks = null)
         {
             GroupId = groupId;
             PlaylistItemId = playlistItemId;
@@ -24,6 +25,7 @@ namespace MediaBrowser.Model.SyncPlay
             Command = command;
             PositionTicks = positionTicks;
             EmittedAt = emittedAt;
+            RelativeSubtitleOffsetTicks = relativeSubtitleOffsetTicks;
         }
 
         /// <summary>
@@ -61,5 +63,14 @@ namespace MediaBrowser.Model.SyncPlay
         /// </summary>
         /// <value>The UTC time when this command has been emitted.</value>
         public DateTime EmittedAt { get; }
+
+        /// <summary>
+        /// Gets the subtitle resync offset carried by this command, relative to the offset the user
+        /// chose manually on the client, or <see langword="null"/> when this command carries no
+        /// subtitle resync. The server must never publish an absolute subtitle offset here; clients
+        /// add this value to their own offset.
+        /// </summary>
+        /// <value>The relative subtitle resync offset.</value>
+        public long? RelativeSubtitleOffsetTicks { get; }
     }
 }

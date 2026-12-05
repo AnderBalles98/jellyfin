@@ -306,6 +306,13 @@ public class EncodingOptions
     public string[] AllowOnDemandMetadataBasedKeyframeExtractionForExtensions { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether identical transcode requests from different clients
+    /// share a single FFmpeg job. Disabled by default; when disabled each client gets its own job
+    /// (legacy behaviour).
+    /// </summary>
+    public bool EnableSharedTranscodeJob { get; set; }
+
+    /// <summary>
     /// Gets or sets the method used for audio seeking in HLS.
     /// </summary>
     [DefaultValue(HlsAudioSeekStrategy.TrimCopiedAudio)]

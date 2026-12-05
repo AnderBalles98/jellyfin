@@ -15,6 +15,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Streaming;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
 using Microsoft.AspNetCore.Http;
@@ -255,7 +256,7 @@ public static class StreamingHelpers
             ? GetOutputFileExtension(state, mediaSource)
             : ("." + GetContainerFileExtension(state.OutputContainer));
 
-        state.OutputFilePath = GetOutputFilePath(state, ext, serverConfigurationManager, streamingRequest.DeviceId, streamingRequest.PlaySessionId);
+        state.OutputFilePath = GetOutputFilePath(state, ext, serverConfigurationManager, encodingOptions, streamingRequest.DeviceId, streamingRequest.PlaySessionId);
 
         return state;
     }
@@ -371,18 +372,85 @@ public static class StreamingHelpers
     /// <param name="state">The current <see cref="StreamState"/>.</param>
     /// <param name="outputFileExtension">The file extension of the output file.</param>
     /// <param name="serverConfigurationManager">Instance of the <see cref="IServerConfigurationManager"/> interface.</param>
-    /// <param name="deviceId">The device id.</param>
-    /// <param name="playSessionId">The play session id.</param>
+    /// <param name="encodingOptions">The <see cref="EncodingOptions"/> carrying the EnableSharedTranscodeJob feature flag.</param>
+    /// <param name="deviceId">The id of the requesting device; only part of the key when the flag is off.</param>
+    /// <param name="playSessionId">The play session id; only part of the key when the flag is off.</param>
     /// <returns>The complete file path, including the folder, for the transcoding file.</returns>
-    private static string GetOutputFilePath(StreamState state, string outputFileExtension, IServerConfigurationManager serverConfigurationManager, string? deviceId, string? playSessionId)
+    /// <remarks>
+    /// The file name is derived from <see cref="ComputeShareKey"/>, which excludes the device id and
+    /// play session id when the EnableSharedTranscodeJob feature flag is on, so that concurrent
+    /// clients requesting the same stream land on one shared FFmpeg job instead of one job each.
+    /// When the flag is off, the client ids stay in the key and each client gets its own job.
+    /// </remarks>
+    private static string GetOutputFilePath(
+        StreamState state,
+        string outputFileExtension,
+        IServerConfigurationManager serverConfigurationManager,
+        EncodingOptions encodingOptions,
+        string? deviceId,
+        string? playSessionId)
     {
-        var data = $"{state.MediaPath}-{state.UserAgent}-{deviceId!}-{playSessionId!}";
-
-        var filename = data.GetMD5().ToString("N", CultureInfo.InvariantCulture);
-        var ext = outputFileExtension.ToLowerInvariant();
+        var filename = ComputeShareKey(state, outputFileExtension, encodingOptions.EnableSharedTranscodeJob, deviceId, playSessionId);
         var folder = serverConfigurationManager.GetTranscodePath();
 
-        return Path.Combine(folder, filename + ext);
+        return Path.Combine(folder, filename + outputFileExtension.ToLowerInvariant());
+    }
+
+    /// <summary>
+    /// Computes the file name (hash) that identifies the transcode output for a set of stream
+    /// parameters. Two requests with the same key produce the same FFmpeg job, so the key must
+    /// capture everything that changes the produced media (source, selected video/audio/subtitle
+    /// streams and encoding parameters) and must never include anything that identifies a client
+    /// (device id, play session id), otherwise clients could not share a transcode.
+    /// </summary>
+    /// <param name="state">The current <see cref="StreamState"/>.</param>
+    /// <param name="outputFileExtension">The file extension of the output file.</param>
+    /// <param name="sharedJobsEnabled">Whether the EnableSharedTranscodeJob feature flag is on. When false (legacy) the client ids are part of the key; when true they are excluded so clients share.</param>
+    /// <param name="deviceId">The id of the requesting device; only used when <paramref name="sharedJobsEnabled"/> is false.</param>
+    /// <param name="playSessionId">The play session id; only used when <paramref name="sharedJobsEnabled"/> is false.</param>
+    /// <returns>The hash that identifies the share key, without the file extension.</returns>
+    internal static string ComputeShareKey(
+        StreamState state,
+        string outputFileExtension,
+        bool sharedJobsEnabled,
+        string? deviceId = null,
+        string? playSessionId = null)
+    {
+        var request = state.BaseRequest;
+
+        // Decision D1=C: a job is only shared when video, audio and subtitle selection match, so
+        // all three stream indices are part of the key. Keeping them isolated here lets a later
+        // iteration share video-only streams with separate audio/subtitle jobs.
+        // The user agent shapes the produced output (segment length, audio channel and bitrate
+        // choices), so it is the "relevant profile" part of the key.
+        var data = string.Join(
+            "-",
+            state.MediaPath,
+            state.UserAgent ?? "none",
+            state.OutputContainer,
+            outputFileExtension,
+            request.AudioStreamIndex?.ToString(CultureInfo.InvariantCulture) ?? "none",
+            request.SubtitleStreamIndex?.ToString(CultureInfo.InvariantCulture) ?? "none",
+            state.VideoStream?.Index.ToString(CultureInfo.InvariantCulture) ?? "none",
+            state.AudioStream?.Index.ToString(CultureInfo.InvariantCulture) ?? "none",
+            state.SubtitleStream?.Index.ToString(CultureInfo.InvariantCulture) ?? "none",
+            state.ActualOutputVideoCodec ?? "none",
+            state.ActualOutputAudioCodec ?? "none",
+            request.VideoBitRate?.ToString(CultureInfo.InvariantCulture) ?? "none",
+            state.OutputVideoBitrate?.ToString(CultureInfo.InvariantCulture) ?? "none",
+            state.OutputWidth?.ToString(CultureInfo.InvariantCulture) ?? "none",
+            state.OutputHeight?.ToString(CultureInfo.InvariantCulture) ?? "none",
+            request.MaxWidth?.ToString(CultureInfo.InvariantCulture) ?? "none",
+            request.MaxHeight?.ToString(CultureInfo.InvariantCulture) ?? "none");
+
+        if (!sharedJobsEnabled)
+        {
+            // Legacy behaviour: salt the key with the client ids so each device and play session
+            // gets its own transcode job instead of sharing one.
+            data = string.Concat(data, "-", deviceId ?? "none", "-", playSessionId ?? "none");
+        }
+
+        return data.GetMD5().ToString("N", CultureInfo.InvariantCulture);
     }
 
     /// <summary>
