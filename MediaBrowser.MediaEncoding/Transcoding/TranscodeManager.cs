@@ -17,6 +17,7 @@ using MediaBrowser.Common;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Configuration;
+using MediaBrowser.Controller.Exceptions;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Session;
@@ -487,7 +488,9 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
         {
             OnTranscodeFailedToStart(outputPath, transcodingJobType, state);
 
-            throw new ArgumentException(BuildUnsupportedEncoderMessage(videoEncoder, state.OutputVideoCodec));
+            // Not null: the message is only built when videoEncoder is non-blank and not "copy",
+            // and state.OutputVideoCodec is non-empty for a playable media stream.
+            throw new UserVisibleException(BuildUnsupportedEncoderMessage(videoEncoder, state.OutputVideoCodec)!);
         }
 
         // If subtitles get burned in fonts may need to be extracted from the media file

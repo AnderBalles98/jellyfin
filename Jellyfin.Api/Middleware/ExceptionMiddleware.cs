@@ -3,8 +3,11 @@ using System.IO;
 using System.Net.Mime;
 using System.Net.Sockets;
 using System.Threading.Tasks;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Extensions;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Authentication;
+using MediaBrowser.Controller.Exceptions;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Net;
 using Microsoft.AspNetCore.Hosting;
@@ -92,12 +95,31 @@ public class ExceptionMiddleware
             context.Response.StatusCode = GetStatusCode(ex);
             context.Response.ContentType = MediaTypeNames.Text.Plain;
 
-            // Don't send exception unless the server is in a Development environment
-            var errorContent = _hostEnvironment.IsDevelopment()
-                    ? NormalizeExceptionMessage(ex.Message)
-                    : "Error processing request.";
+            var errorContent = BuildErrorContent(ex, _hostEnvironment.IsDevelopment(), _configuration.ApplicationPaths);
             await context.Response.WriteAsync(errorContent).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Builds the response body for a failed request.
+    /// </summary>
+    /// <param name="ex">The exception being handled.</param>
+    /// <param name="isDevelopment">Whether the server is running in a Development environment.</param>
+    /// <param name="applicationPaths">Application paths used to strip local filesystem details from the message.</param>
+    /// <returns>The message shown to the client.</returns>
+    /// <remarks>
+    /// Only Development mode or exceptions explicitly marked <see cref="UserVisibleException"/> expose
+    /// their message; anything else is replaced by a generic text so arbitrary exception details
+    /// (paths, internals) never leak outside Development.
+    /// </remarks>
+    internal static string BuildErrorContent(Exception ex, bool isDevelopment, IServerApplicationPaths applicationPaths)
+    {
+        if (isDevelopment || ex is UserVisibleException)
+        {
+            return NormalizeExceptionMessage(ex.Message, applicationPaths);
+        }
+
+        return "Error processing request.";
     }
 
     private static Exception GetActualException(Exception ex)
@@ -124,6 +146,9 @@ public class ExceptionMiddleware
     {
         return ex switch
         {
+            // UserVisibleException is an actionable configuration/request problem, not a server fault,
+            // so it maps to 400 rather than 500.
+            UserVisibleException => StatusCodes.Status400BadRequest,
             ArgumentException => StatusCodes.Status400BadRequest,
             AuthenticationException => StatusCodes.Status401Unauthorized,
             SecurityException => StatusCodes.Status403Forbidden,
@@ -136,14 +161,17 @@ public class ExceptionMiddleware
     }
 
     private string NormalizeExceptionMessage(string msg)
+        => NormalizeExceptionMessage(msg, _configuration.ApplicationPaths);
+
+    private static string NormalizeExceptionMessage(string msg, IServerApplicationPaths applicationPaths)
     {
         // Strip any information we don't want to reveal
         return msg.Replace(
-                _configuration.ApplicationPaths.ProgramSystemPath,
+                applicationPaths.ProgramSystemPath,
                 string.Empty,
                 StringComparison.OrdinalIgnoreCase)
             .Replace(
-                _configuration.ApplicationPaths.ProgramDataPath,
+                applicationPaths.ProgramDataPath,
                 string.Empty,
                 StringComparison.OrdinalIgnoreCase);
     }
