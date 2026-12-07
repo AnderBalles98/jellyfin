@@ -1629,6 +1629,14 @@ public class DynamicHlsController : BaseJellyfinApiController
         var outputFileNameWithoutExtension = Path.GetFileNameWithoutExtension(outputPath);
         var outputPrefix = Path.Combine(directory, outputFileNameWithoutExtension);
         var outputExtension = EncodingHelper.GetSegmentFileExtension(state.Request.SegmentContainer);
+
+        // Some ffmpeg builds produce unplayable fragmented-MP4 HLS segments for this pipeline, so
+        // fall back to the classic MPEG-TS segment container, which every HLS player supports.
+        if (string.Equals(outputExtension, ".mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            outputExtension = ".ts";
+        }
+
         var outputTsArg = outputPrefix + "%d" + outputExtension;
 
         var segmentFormat = string.Empty;
