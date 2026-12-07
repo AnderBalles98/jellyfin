@@ -282,27 +282,19 @@ public class MediaInfoHelper
                     ? streamInfo.PlayMethod == PlayMethod.DirectPlay || streamInfo.PlayMethod == PlayMethod.DirectStream
                     : streamInfo.PlayMethod == PlayMethod.DirectPlay;
 
-            mediaSource.SupportsTranscoding =
+            var transcodingSupportedByProfile =
                 streamInfo.PlayMethod == PlayMethod.DirectStream
                 || mediaSource.TranscodingContainer is not null
                 || profile.TranscodingProfiles.Any(i => i.Type == streamInfo.MediaType && i.Context == options.Context);
 
-            if (item is Audio)
-            {
-                if (!user.HasPermission(PermissionKind.EnableAudioPlaybackTranscoding))
-                {
-                    mediaSource.SupportsTranscoding = false;
-                }
-            }
-            else if (item is Video)
-            {
-                if (!user.HasPermission(PermissionKind.EnableAudioPlaybackTranscoding)
-                    && !user.HasPermission(PermissionKind.EnableVideoPlaybackTranscoding)
-                    && !user.HasPermission(PermissionKind.EnablePlaybackRemuxing))
-                {
-                    mediaSource.SupportsTranscoding = false;
-                }
-            }
+            // Remuxing only allows copying the original streams into a new container, which is a direct stream of the
+            // source file and not a transcode, so EnablePlaybackRemuxing deliberately does not appear here.
+            var canTranscodeItem = item is Audio
+                ? user.HasPermission(PermissionKind.EnableAudioPlaybackTranscoding)
+                : (user.HasPermission(PermissionKind.EnableVideoPlaybackTranscoding)
+                    || user.HasPermission(PermissionKind.EnableAudioPlaybackTranscoding));
+
+            mediaSource.SupportsTranscoding = transcodingSupportedByProfile && canTranscodeItem;
 
             if (mediaSource.IsRemote && user.HasPermission(PermissionKind.ForceRemoteSourceTranscoding))
             {
@@ -319,7 +311,7 @@ public class MediaInfoHelper
             }
             else
             {
-                if (!mediaSource.SupportsDirectPlay && (mediaSource.SupportsTranscoding || mediaSource.SupportsDirectStream))
+                if (mediaSource.SupportsTranscoding && !mediaSource.SupportsDirectPlay)
                 {
                     streamInfo.PlayMethod = PlayMethod.Transcode;
                     mediaSource.TranscodingUrl = streamInfo.ToUrl(null, claimsPrincipal.GetToken(), null);
@@ -337,6 +329,25 @@ public class MediaInfoHelper
                     if (streamInfo.AlwaysBurnInSubtitleWhenTranscoding)
                     {
                         mediaSource.TranscodingUrl += "&alwaysBurnInSubtitleWhenTranscoding=true";
+                    }
+                }
+
+                // StreamBuilder fills TranscodingContainer/TranscodingSubProtocol from any matching transcoding
+                // profile before user policy is applied, so a user who may not transcode still receives HLS
+                // transcode descriptors. Replace them with the direct-stream container when one is available,
+                // and clear them entirely when the source is not playable at all, so clients never start an
+                // HLS session the server will refuse to serve.
+                if (!mediaSource.SupportsTranscoding)
+                {
+                    if (mediaSource.SupportsDirectStream)
+                    {
+                        mediaSource.TranscodingContainer = streamInfo.Container;
+                        mediaSource.TranscodingSubProtocol = streamInfo.SubProtocol;
+                    }
+                    else
+                    {
+                        mediaSource.TranscodingContainer = null;
+                        mediaSource.TranscodingSubProtocol = default;
                     }
                 }
             }

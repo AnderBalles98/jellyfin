@@ -1,10 +1,16 @@
 using System;
 using System.Globalization;
+using System.Net;
+using System.Security.Claims;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Api.Constants;
 using Jellyfin.Api.Helpers;
+using Jellyfin.Data;
+using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Configuration;
@@ -13,8 +19,12 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Model.Configuration;
+using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
+using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -511,6 +521,259 @@ namespace Jellyfin.Api.Tests.Helpers
             appHost.Setup(x => x.GetSmartApiUrl(It.IsAny<HttpRequest>())).Returns(smartApiUrl);
 
             return CreateHelper(mediaSourceManager: mediaSourceManager.Object, appHost: appHost.Object, baseUrl: baseUrl);
+        }
+
+        // ---------------------------------------------------------------------------------------------------------
+        // Transcoding policy tests.
+        //
+        // Strategy: end-to-end through the two public helpers MediaInfoController.GetPostedPlaybackInfo drives,
+        // namely GetPlaybackInfo followed by SetDeviceSpecificData for every returned source
+        // (see MediaInfoController.cs:177-217). SetDeviceSpecificData constructs the real StreamBuilder over the
+        // IMediaEncoder mock, so the real playback determination runs against a realistic device profile and the
+        // assertions land on the exact MediaSourceInfo the API serializes back. No production seam had to be
+        // invented for these tests.
+        //
+        // The profile is built so the source cannot be direct played (its container is absent from the direct play
+        // profile) and must instead be remuxed into the HLS transcode container, which is the situation the reported
+        // bug produces.
+        //
+        // The user policy is expressed the way production expresses it: a User entity whose Permissions carry
+        // EnableAudioPlaybackTranscoding / EnableVideoPlaybackTranscoding / EnablePlaybackRemuxing.
+        // ---------------------------------------------------------------------------------------------------------
+
+        private static User CreateUserWithTranscodingPermissions(bool audioTranscoding, bool videoTranscoding, bool remuxing)
+        {
+            var user = new User("policytest", "Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider", "Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider");
+            user.AddDefaultPermissions();
+            user.AddDefaultPreferences();
+            user.SetPermission(PermissionKind.EnableAudioPlaybackTranscoding, audioTranscoding);
+            user.SetPermission(PermissionKind.EnableVideoPlaybackTranscoding, videoTranscoding);
+            user.SetPermission(PermissionKind.EnablePlaybackRemuxing, remuxing);
+            return user;
+        }
+
+        private static DeviceProfile CreateHlsCapableVideoProfile()
+        {
+            return new DeviceProfile
+            {
+                Id = Guid.NewGuid(),
+                Name = "Policy test profile",
+                MaxStreamingBitrate = 120_000_000,
+                DirectPlayProfiles =
+                [
+                    // Deliberately does not list the source container, so the source cannot be direct played and the
+                    // server falls back to remuxing it into the HLS transcode container. That is exactly the shape of
+                    // the reported production failure: the client gets a stream it must start through HLS.
+                    new DirectPlayProfile { Type = DlnaProfileType.Video, Container = "mp4", VideoCodec = "h264", AudioCodec = "aac" }
+                ],
+                TranscodingProfiles =
+                [
+                    new TranscodingProfile
+                    {
+                        Type = DlnaProfileType.Video,
+                        Container = "ts",
+                        VideoCodec = "h264",
+                        AudioCodec = "aac",
+                        Protocol = MediaStreamProtocol.hls,
+                        Context = EncodingContext.Streaming
+                    }
+                ],
+                CodecProfiles = [],
+                ContainerProfiles = [],
+                SubtitleProfiles = []
+            };
+        }
+
+        private static MediaSourceInfo CreateVideoSource(Guid itemId)
+        {
+            return new MediaSourceInfo
+            {
+                Id = itemId.ToString("N", CultureInfo.InvariantCulture),
+                Name = "Policy test source",
+                Protocol = MediaProtocol.File,
+                Path = "/media/movies/policy-test.mkv",
+                Container = "mkv",
+                Bitrate = 8_000_000,
+                RunTimeTicks = 60_000_000_000,
+                SupportsDirectPlay = true,
+                SupportsDirectStream = true,
+                SupportsTranscoding = true,
+                MediaStreams =
+                [
+                    new MediaStream
+                    {
+                        Type = MediaStreamType.Video,
+                        Index = 0,
+                        Codec = "h264",
+                        Width = 1920,
+                        Height = 1080,
+                        BitRate = 6_000_000,
+                        IsDefault = true
+                    },
+                    new MediaStream
+                    {
+                        Type = MediaStreamType.Audio,
+                        Index = 1,
+                        Codec = "aac",
+                        Channels = 2,
+                        BitRate = 192_000,
+                        IsDefault = true
+                    }
+                ]
+            };
+        }
+
+        private static ClaimsPrincipal CreateClaimsPrincipal(User user)
+        {
+            var claims = new[]
+            {
+                new Claim(InternalClaimTypes.UserId, user.Id.ToString("N", CultureInfo.InvariantCulture)),
+                new Claim(InternalClaimTypes.DeviceId, Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)),
+                new Claim(InternalClaimTypes.Token, "policy-test-token")
+            };
+
+            return new ClaimsPrincipal(new ClaimsIdentity(claims));
+        }
+
+        /// <summary>
+        /// Runs the same two helper calls MediaInfoController.GetPostedPlaybackInfo performs and returns the single
+        /// media source the API would serialize back to the client.
+        /// </summary>
+        private static async Task<MediaSourceInfo> GetControllerPlaybackInfoSource(User user)
+        {
+            var itemId = Guid.NewGuid();
+            var item = new Movie { Id = itemId };
+            var mediaSource = CreateVideoSource(itemId);
+            var profile = CreateHlsCapableVideoProfile();
+
+            var mediaSourceManager = new Mock<IMediaSourceManager>();
+            mediaSourceManager
+                .Setup(x => x.GetPlaybackMediaSources(It.IsAny<BaseItem>(), It.IsAny<User>(), true, true, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new[] { mediaSource });
+
+            var userManager = new Mock<IUserManager>();
+            userManager.Setup(x => x.GetUserById(It.IsAny<Guid>())).Returns(user);
+
+            var helper = new MediaInfoHelper(
+                userManager.Object,
+                Mock.Of<ILibraryManager>(),
+                mediaSourceManager.Object,
+                Mock.Of<IMediaEncoder>(),
+                CreateServerConfigurationManager(),
+                Mock.Of<ILogger<MediaInfoHelper>>(),
+                Mock.Of<INetworkManager>(),
+                Mock.Of<IDeviceManager>(),
+                Mock.Of<IServerApplicationHost>());
+
+            var info = await helper.GetPlaybackInfo(item, user, Mock.Of<HttpRequest>()).ConfigureAwait(true);
+
+            foreach (var source in info.MediaSources)
+            {
+                helper.SetDeviceSpecificData(
+                    item,
+                    source,
+                    profile,
+                    CreateClaimsPrincipal(user),
+                    profile.MaxStreamingBitrate,
+                    0,
+                    string.Empty,
+                    null,
+                    null,
+                    null,
+                    info.PlaySessionId!,
+                    user.Id,
+                    enableDirectPlay: true,
+                    enableDirectStream: true,
+                    enableTranscoding: true,
+                    allowVideoStreamCopy: true,
+                    allowAudioStreamCopy: true,
+                    alwaysBurnInSubtitleWhenTranscoding: false,
+                    new IPAddress(168_191_001));
+            }
+
+            return Assert.Single(info.MediaSources);
+        }
+
+        private static IServerConfigurationManager CreateServerConfigurationManager()
+        {
+            var serverConfigurationManager = new Mock<IServerConfigurationManager>();
+            serverConfigurationManager
+                .Setup(x => x.GetConfiguration(It.IsAny<string>()))
+                .Returns(new NetworkConfiguration());
+            serverConfigurationManager
+                .SetupGet(x => x.Configuration)
+                .Returns(new ServerConfiguration());
+
+            return serverConfigurationManager.Object;
+        }
+
+        [Theory]
+        [InlineData(false, false, true)] // (a) the reported production case: only remuxing allowed
+        [InlineData(false, false, false)] // (d) nothing at all
+        public async Task SetDeviceSpecificData_VideoItemWithoutMatchingTranscodePermission_DisablesTranscoding(
+            bool audioTranscoding,
+            bool videoTranscoding,
+            bool remuxing)
+        {
+            // A video item needs at least one of the video/audio transcoding permissions to be allowed to
+            // transcode. EnablePlaybackRemuxing never enables transcoding on its own: remuxing only ever permits a
+            // direct stream of the original streams, so SupportsTranscoding must stay false and the response must
+            // not advertise a TranscodingUrl the client would happily start playing. TranscodingContainer may still
+            // carry the direct-stream container, which is expected and correct: it describes the remux the client is
+            // allowed to perform, not an HLS transcode session.
+            var user = CreateUserWithTranscodingPermissions(audioTranscoding, videoTranscoding, remuxing);
+
+            var mediaSource = await GetControllerPlaybackInfoSource(user).ConfigureAwait(true);
+
+            Assert.Null(mediaSource.TranscodingUrl);
+            Assert.False(mediaSource.SupportsTranscoding);
+        }
+
+        [Theory]
+        [InlineData(true, false, true)] // (b) audio transcode only
+        [InlineData(false, true, true)] // (c) video transcode only
+        public async Task SetDeviceSpecificData_VideoItemWithSingleTranscodePermission_KeepsTranscodingEnabled(
+            bool audioTranscoding,
+            bool videoTranscoding,
+            bool remuxing)
+        {
+            // A video item may legitimately need an audio-only transcode, for example when the client supports the
+            // video codec but not the audio track and the video stream is copied. Requiring
+            // EnableVideoPlaybackTranscoding alone would drop that supported and wanted path, which is exactly the
+            // defect of the previous gate: it only honoured the policy once all three permissions were false.
+            var user = CreateUserWithTranscodingPermissions(audioTranscoding, videoTranscoding, remuxing);
+
+            var mediaSource = await GetControllerPlaybackInfoSource(user).ConfigureAwait(true);
+
+            Assert.True(mediaSource.SupportsTranscoding);
+            Assert.NotNull(mediaSource.TranscodingUrl);
+        }
+
+        [Fact]
+        public async Task SetDeviceSpecificData_RemuxingOnlyVideoItem_ExposesNoTranscodeDescriptors()
+        {
+            // Case (a) in detail: remuxing is allowed but neither audio nor video transcoding is. The remux path may
+            // direct stream, but the response must not carry any of the transcode descriptors the client uses to
+            // start an HLS playback session. The container descriptor is allowed because the client still
+            // direct-streams the remux; only the HLS transcode session must not be advertised.
+            var user = CreateUserWithTranscodingPermissions(audioTranscoding: false, videoTranscoding: false, remuxing: true);
+
+            var mediaSource = await GetControllerPlaybackInfoSource(user).ConfigureAwait(true);
+
+            Assert.Null(mediaSource.TranscodingUrl);
+            Assert.False(mediaSource.SupportsTranscoding);
+            Assert.NotEqual(MediaStreamProtocol.hls, mediaSource.TranscodingSubProtocol);
+        }
+
+        [Fact]
+        public async Task SetDeviceSpecificData_AllTranscodingPermissionsGranted_KeepsTranscodingEnabled()
+        {
+            // No-regression guard: with every playback permission granted the user must still be offered transcoding.
+            var user = CreateUserWithTranscodingPermissions(audioTranscoding: true, videoTranscoding: true, remuxing: true);
+
+            var mediaSource = await GetControllerPlaybackInfoSource(user).ConfigureAwait(true);
+
+            Assert.True(mediaSource.SupportsTranscoding);
         }
     }
 }
