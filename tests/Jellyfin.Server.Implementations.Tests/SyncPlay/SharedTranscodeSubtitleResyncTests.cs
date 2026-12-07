@@ -2,9 +2,11 @@ using System;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
+using MediaBrowser.Controller.SyncPlay.Requests;
 using MediaBrowser.Model.SyncPlay;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -103,6 +105,74 @@ public class SharedTranscodeSubtitleResyncTests
             harness.Group.MaxSubtitleResyncTicks);
     }
 
+    [Fact]
+    public void SubtitleResync_ComputesDriftFromMemberPosition()
+    {
+        // With the flag on, the command has to carry the real drift measured against the group
+        // reference, not a constant zero: a member reporting a position offset by one tolerated
+        // drift window must receive exactly that (relative) correction.
+        var harness = new SyncPlayGroupHarness();
+        harness.Group.EnableSubtitleResync = true;
+
+        var referenceTicks = TimeSpan.FromMinutes(10).Ticks;
+        harness.Group.SetPlayQueue(new[] { harness.PlaylistItemId }, 0, referenceTicks);
+
+        // SetPlayQueue is the last position write (SetPlayingItem would restart the position at 0).
+        // The member reports a position inside the tolerated drift window around the reference, so
+        // the correction is not clamped and the test asserts the exact measured drift.
+        var expectedDrift = harness.Group.MaxSubtitleResyncTicks;
+        var member = harness.CreateSession("session-2", referenceTicks + expectedDrift);
+        harness.Group.SessionJoin(member, new JoinGroupRequest(harness.Group.GroupId), CancellationToken.None);
+
+        var command = harness.Group.NewSyncPlayCommand(SendCommandType.Seek);
+
+        Assert.NotNull(command.RelativeSubtitleOffsetTicks);
+        Assert.NotEqual(0, command.RelativeSubtitleOffsetTicks!.Value);
+        Assert.Equal(expectedDrift, command.RelativeSubtitleOffsetTicks!.Value);
+    }
+
+    [Fact]
+    public void SubtitleResync_DriftIsClamped()
+    {
+        // A member 5 minutes off the group reference must not be moved by the full 5 minutes: the
+        // measured drift has to come out clamped to the tolerated drift window.
+        var harness = new SyncPlayGroupHarness();
+        harness.Group.EnableSubtitleResync = true;
+
+        var referenceTicks = TimeSpan.FromMinutes(10).Ticks;
+        harness.Group.SetPlayQueue(new[] { harness.PlaylistItemId }, 0, referenceTicks);
+
+        var member = harness.CreateSession(
+            "session-2",
+            referenceTicks + TimeSpan.FromMinutes(5).Ticks);
+        harness.Group.SessionJoin(member, new JoinGroupRequest(harness.Group.GroupId), CancellationToken.None);
+
+        var command = harness.Group.NewSyncPlayCommand(SendCommandType.Seek);
+
+        Assert.NotNull(command.RelativeSubtitleOffsetTicks);
+        Assert.Equal(harness.Group.MaxSubtitleResyncTicks, command.RelativeSubtitleOffsetTicks!.Value);
+    }
+
+    [Fact]
+    public void SubtitleResync_SessionWithoutPosition_PublishesZero()
+    {
+        // A member that has not reported a position (PlayState.PositionTicks is null, fed by
+        // POST /Sessions/Playing/Progress) gives no measurement, so the published correction is 0.
+        var harness = new SyncPlayGroupHarness();
+        harness.Group.EnableSubtitleResync = true;
+
+        var referenceTicks = TimeSpan.FromMinutes(10).Ticks;
+        harness.Group.SetPlayQueue(new[] { harness.PlaylistItemId }, 0, referenceTicks);
+
+        var member = harness.CreateSession("session-2", positionTicks: null);
+        harness.Group.SessionJoin(member, new JoinGroupRequest(harness.Group.GroupId), CancellationToken.None);
+
+        var command = harness.Group.NewSyncPlayCommand(SendCommandType.Seek);
+
+        Assert.NotNull(command.RelativeSubtitleOffsetTicks);
+        Assert.Equal(0, command.RelativeSubtitleOffsetTicks!.Value);
+    }
+
     private sealed class SyncPlayGroupHarness
     {
         public SyncPlayGroupHarness()
@@ -114,7 +184,12 @@ public class SharedTranscodeSubtitleResyncTests
             var libraryManager = new Mock<ILibraryManager>();
             var item = new Mock<BaseItem>();
             item.Object.RunTimeTicks = TimeSpan.FromMinutes(30).Ticks;
+            item.Setup(i => i.IsVisibleStandalone(It.IsAny<User>())).Returns(true);
             libraryManager.Setup(m => m.GetItemById(PlaylistItemId)).Returns(item.Object);
+
+            var userManager = new Mock<IUserManager>();
+            var user = new User("tester", "auth-provider", "pwdreset-provider");
+            userManager.Setup(m => m.GetUserById(It.IsAny<Guid>())).Returns(user);
 
             var sessionManager = new Mock<ISessionManager>();
             sessionManager
@@ -127,9 +202,11 @@ public class SharedTranscodeSubtitleResyncTests
                     It.IsAny<CancellationToken>()))
                 .Returns(Task.CompletedTask);
 
+            SessionManager = sessionManager;
+
             Group = new SyncPlayGroup(
                 NullLoggerFactory.Instance,
-                new Mock<IUserManager>().Object,
+                userManager.Object,
                 sessionManager.Object,
                 libraryManager.Object);
         }
@@ -137,5 +214,22 @@ public class SharedTranscodeSubtitleResyncTests
         public SyncPlayGroup Group { get; }
 
         public Guid PlaylistItemId { get; }
+
+        private Mock<ISessionManager> SessionManager { get; }
+
+        /// <summary>
+        /// Creates a session whose PlayState already carries a reported position, mimicking a
+        /// member that has been feeding POST /Sessions/Playing/Progress.
+        /// </summary>
+        public SessionInfo CreateSession(string id, long? positionTicks)
+        {
+            var session = new SessionInfo(SessionManager.Object, NullLogger.Instance)
+            {
+                Id = id,
+                UserName = id
+            };
+            session.PlayState.PositionTicks = positionTicks;
+            return session;
+        }
     }
 }

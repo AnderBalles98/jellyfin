@@ -484,11 +484,10 @@ namespace Emby.Server.Implementations.SyncPlay
         /// <inheritdoc />
         public SendCommand NewSyncPlayCommand(SendCommandType type)
         {
-            // Server-to-member subtitle drift measurement does not exist yet, so the published
-            // relative correction is 0; it still stays inside ClampSubtitleResyncTicks so that the
-            // command contract (relative, bounded, never absolute) holds from day one.
+            // The published correction is the measured drift clamped to MaxSubtitleResyncTicks, so
+            // the command contract (relative, bounded, never absolute) holds.
             var relativeSubtitleOffsetTicks = EnableSubtitleResync
-                ? ClampSubtitleResyncTicks(0)
+                ? ClampSubtitleResyncTicks(ComputeSubtitleDriftTicks())
                 : (long?)null;
 
             return new SendCommand(
@@ -499,6 +498,32 @@ namespace Emby.Server.Implementations.SyncPlay
                 PositionTicks,
                 DateTime.UtcNow,
                 relativeSubtitleOffsetTicks);
+        }
+
+        /// <summary>
+        /// Computes the current subtitle drift, in ticks, between the group reference
+        /// (<see cref="PositionTicks"/>) and the position a member session has reported.
+        /// </summary>
+        /// <remarks>
+        /// The first session whose reported position (the <c>PlayState.PositionTicks</c> fed by
+        /// POST /Sessions/Playing/Progress) is not null is used as the measurement source: SyncPlay keeps every member aligned to the same group
+        /// reference, so any reported position is representative and picking the first one avoids
+        /// dictating per-member corrections. Callers already hold the Group lock (SyncPlayManager
+        /// synchronises on the group), so no additional locking is needed here.
+        /// </remarks>
+        /// <returns>The measured drift in ticks, or 0 when no session has reported a position.</returns>
+        private long ComputeSubtitleDriftTicks()
+        {
+            foreach (var session in _participantSessions.Values)
+            {
+                var reportedPosition = session.PlayState.PositionTicks;
+                if (reportedPosition is not null)
+                {
+                    return reportedPosition.Value - PositionTicks;
+                }
+            }
+
+            return 0;
         }
 
         /// <summary>
