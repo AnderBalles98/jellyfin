@@ -9,13 +9,16 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Api.Controllers;
 using Jellyfin.Api.Extensions;
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Extensions;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller.Configuration;
+using MediaBrowser.Controller.Exceptions;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Streaming;
@@ -110,6 +113,34 @@ public class DynamicHlsHelper
             cancellationTokenSource).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Rejects the master playlist when the requested video cannot be delivered without re-encoding it and the
+    /// requesting user may not transcode video. Refusing here keeps the failure at the playlist request instead of
+    /// advertising segment URLs that <c>TranscodeManager.StartFfMpeg</c> would reject once the client asks for one.
+    /// </summary>
+    /// <param name="state">The streaming state resolved for the request.</param>
+    /// <param name="user">The requesting user.</param>
+    /// <exception cref="UserVisibleException">The user may not transcode this video.</exception>
+    private void EnsureTranscodeAllowed(StreamState state, ClaimsPrincipal user)
+    {
+        // Audio-only and live TV requests carry no VideoRequest, and remuxing (video "copy") never re-encodes.
+        if (state.VideoRequest is null || EncodingHelper.IsCopyCodec(state.OutputVideoCodec))
+        {
+            return;
+        }
+
+        var userId = user.GetUserId();
+        var requestingUser = userId.IsEmpty() ? null : _userManager.GetUserById(userId);
+        if (requestingUser is null || requestingUser.HasPermission(PermissionKind.EnableVideoPlaybackTranscoding))
+        {
+            return;
+        }
+
+        throw new UserVisibleException(
+            TranscodeBlockedMessage.Build(state.OutputVideoCodec, state.VideoStream?.Codec)
+            ?? "User does not have access to video transcoding.");
+    }
+
     private async Task<ActionResult> GetMasterPlaylistInternal(
         StreamingRequestDto streamingRequest,
         bool isHeadRequest,
@@ -135,6 +166,8 @@ public class DynamicHlsHelper
                 transcodingJobType,
                 cancellationTokenSource.Token)
             .ConfigureAwait(false);
+
+        EnsureTranscodeAllowed(state, _httpContextAccessor.HttpContext.User);
 
         _httpContextAccessor.HttpContext.Response.Headers.Append(HeaderNames.Expires, "0");
         if (isHeadRequest)
