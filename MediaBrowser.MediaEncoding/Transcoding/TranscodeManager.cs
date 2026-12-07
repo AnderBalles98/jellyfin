@@ -477,6 +477,19 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
 
         ArgumentException.ThrowIfNullOrEmpty(_mediaEncoder.EncoderPath);
 
+        var videoEncoder = state.IsOutputVideo
+            ? _encodingHelper.GetVideoEncoder(state, _serverConfigurationManager.GetEncodingOptions())
+            : null;
+
+        if (!string.IsNullOrWhiteSpace(videoEncoder)
+            && !EncodingHelper.IsCopyCodec(videoEncoder)
+            && !_mediaEncoder.SupportsEncoder(videoEncoder))
+        {
+            OnTranscodeFailedToStart(outputPath, transcodingJobType, state);
+
+            throw new ArgumentException(BuildUnsupportedEncoderMessage(videoEncoder, state.OutputVideoCodec));
+        }
+
         // If subtitles get burned in fonts may need to be extracted from the media file
         if (state.SubtitleStream is not null && (state.SubtitleDeliveryMethod == SubtitleDeliveryMethod.Encode || state.BaseRequest.AlwaysBurnInSubtitleWhenTranscoding))
         {
@@ -822,6 +835,38 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
     /// <param name="DeviceId">The device id of the consuming client.</param>
     /// <param name="PlaySessionId">The play session id of the consuming client.</param>
     private sealed record ConsumerKey(string? DeviceId, string? PlaySessionId);
+
+    /// <summary>
+    /// Builds the error message used when the encoder required for a transcode is not available in the
+    /// configured ffmpeg build. Returns null when no error message applies, that is when the encoder is
+    /// unknown, is a copy directive, or no output video codec was selected.
+    /// </summary>
+    /// <param name="videoEncoder">The ffmpeg encoder name selected for the output video, e.g. "libsvtav1".</param>
+    /// <param name="outputVideoCodec">The output video codec, e.g. "av1" or "hevc".</param>
+    /// <returns>The user-facing error message, or null when there is nothing to report.</returns>
+    internal static string? BuildUnsupportedEncoderMessage(string? videoEncoder, string? outputVideoCodec)
+    {
+        if (string.IsNullOrWhiteSpace(videoEncoder)
+            || EncodingHelper.IsCopyCodec(videoEncoder)
+            || string.IsNullOrWhiteSpace(outputVideoCodec))
+        {
+            return null;
+        }
+
+        var codecName = outputVideoCodec.ToLowerInvariant() switch
+        {
+            "av1" => "AV1",
+            "hevc" or "h265" => "HEVC",
+            "h264" => "H.264",
+            _ => outputVideoCodec
+        };
+
+        return string.Format(
+            CultureInfo.InvariantCulture,
+            "The video encoder \"{0}\" ({1}) required for this transcode is not available in the configured ffmpeg build. Install an ffmpeg build that includes it, or play the media with a client that supports its original format.",
+            videoEncoder,
+            codecName);
+    }
 
     private void OnTranscodeFailedToStart(string path, TranscodingJobType type, StreamState state)
     {
