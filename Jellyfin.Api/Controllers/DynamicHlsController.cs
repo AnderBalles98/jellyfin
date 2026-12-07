@@ -2042,6 +2042,24 @@ public class DynamicHlsController : BaseJellyfinApiController
 
     private ActionResult GetSegmentResult(StreamState state, string segmentPath, int segmentIndex, TranscodingJob? transcodingJob)
     {
+        if (!System.IO.File.Exists(segmentPath))
+        {
+            // FFmpeg can quit before writing the requested segment. Serving a file result for a path
+            // that is not on disk fails the response later with an opaque error, so answer 404 instead
+            // and let the client retry finitely.
+            // Only the reader registration made on the transcode job is released here: the segment is
+            // not counted as downloaded (the job's download position stays where it is), and the job is
+            // not started or killed, because it is no longer running when this branch is reached (the
+            // wait loop either observed HasExited or no job corresponds to the playlist).
+            if (transcodingJob is not null)
+            {
+                _transcodeManager.OnTranscodeEndRequest(transcodingJob);
+            }
+
+            _logger.LogWarning("Cannot serve {SegmentPath} as it does not exist on disk", segmentPath);
+            return NotFound();
+        }
+
         var segmentEndingPositionTicks = state.Request.CurrentRuntimeTicks + state.Request.ActualSegmentLengthTicks;
         var result = FileStreamResponseHelpers.GetStaticFileResult(segmentPath, MimeTypes.GetMimeType(segmentPath));
 

@@ -263,6 +263,48 @@ public sealed class DynamicHlsSegmentTests : IAsyncLifetime
         Assert.Equal(0, _job.ActiveRequestCount);
     }
 
+    [Fact]
+    public async Task MissingSegment_AfterTranscodingExit_ReturnsNotFoundInsteadOfMissingFile()
+    {
+        // The requested segment never reached disk: transcoding quit before FFmpeg wrote it.
+        const int MissingSegment = 11;
+        Assert.False(File.Exists(SegmentPath(MissingSegment)));
+
+        // Exercised through the public endpoint so the real GetSegmentResult path decides the response.
+        var request = Request(MissingSegment, TestContext.Current.CancellationToken);
+
+        // Once the request registers on the job it has passed the transcode-restart decision,
+        // so flipping HasExited now represents the shared transcode job quitting mid-wait.
+        await WaitForActiveRequest();
+        _job.HasExited = true;
+
+        var result = await AwaitResult(request.Result);
+
+        Assert.True(
+            result is NotFoundResult or NotFoundObjectResult
+                || (result is StatusCodeResult statusCode && statusCode.StatusCode == StatusCodes.Status404NotFound),
+            "A segment that does not exist must fail with 404, but the controller returned "
+                + (result is PhysicalFileResult physical
+                    ? $"{nameof(PhysicalFileResult)} for '{physical.FileName}', which does not exist on disk."
+                    : $"{result.GetType().Name}."));
+
+        await request.Complete();
+    }
+
+    [Fact]
+    public async Task ExistingSegment_AfterTranscodingExit_ServesFileResult()
+    {
+        // The segment file lives in the per-test temp directory and is removed by DisposeAsync.
+        const int ReadySegment = 12;
+        await WriteSegment(ReadySegment);
+        _job.HasExited = true;
+
+        var request = Request(ReadySegment, TestContext.Current.CancellationToken);
+
+        AssertSegment(ReadySegment, await AwaitResult(request.Result));
+        await request.Complete();
+    }
+
     public async ValueTask DisposeAsync()
     {
         _job.HasExited = true;
@@ -288,6 +330,16 @@ public sealed class DynamicHlsSegmentTests : IAsyncLifetime
         foreach (var callback in completions)
         {
             await callback();
+        }
+    }
+
+    private async Task WaitForActiveRequest()
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (_job.ActiveRequestCount == 0)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The segment request never registered on the transcoding job.");
+            await Task.Delay(10, TestContext.Current.CancellationToken);
         }
     }
 
