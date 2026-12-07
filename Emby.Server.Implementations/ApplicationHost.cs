@@ -612,7 +612,14 @@ namespace Emby.Server.Implementations
 
             serviceCollection.AddSingleton<IPlaylistManager, PlaylistManager>();
 
-            serviceCollection.AddSingleton<ISyncPlayManager, SyncPlayManager>();
+            serviceCollection.AddSingleton<ISyncPlayManager>(provider => new SyncPlayManager(
+                provider.GetRequiredService<ILoggerFactory>(),
+                provider.GetRequiredService<IUserManager>(),
+                provider.GetRequiredService<ISessionManager>(),
+                provider.GetRequiredService<ILibraryManager>())
+            {
+                EnableSubtitleResync = provider.GetRequiredService<IServerConfigurationManager>().GetEncodingOptions().EnableSubtitleResync,
+            });
 
             serviceCollection.AddSingleton<IUserViewManager, UserViewManager>();
 

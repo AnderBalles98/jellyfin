@@ -137,6 +137,15 @@ namespace Emby.Server.Implementations.SyncPlay
         public long MaxSubtitleResyncTicks { get; } = TimeSpan.FromMilliseconds(DefaultMaxPlaybackOffsetMilliseconds).Ticks;
 
         /// <summary>
+        /// Gets or sets a value indicating whether this group publishes a relative subtitle resync
+        /// offset with its SyncPlay commands. Defaults to off (legacy behaviour). The owning
+        /// SyncPlayManager fixes this from the EnableSubtitleResync feature flag when the group
+        /// is created; tests set it directly.
+        /// </summary>
+        /// <value>The subtitle resync feature flag.</value>
+        public bool EnableSubtitleResync { get; set; }
+
+        /// <summary>
         /// Gets the maximum time, in milliseconds, the group waits for its members to report ready.
         /// </summary>
         /// <value>The group-wait timeout.</value>
@@ -475,13 +484,21 @@ namespace Emby.Server.Implementations.SyncPlay
         /// <inheritdoc />
         public SendCommand NewSyncPlayCommand(SendCommandType type)
         {
+            // Server-to-member subtitle drift measurement does not exist yet, so the published
+            // relative correction is 0; it still stays inside ClampSubtitleResyncTicks so that the
+            // command contract (relative, bounded, never absolute) holds from day one.
+            var relativeSubtitleOffsetTicks = EnableSubtitleResync
+                ? ClampSubtitleResyncTicks(0)
+                : (long?)null;
+
             return new SendCommand(
                 GroupId,
                 PlayQueue.GetPlayingItemPlaylistId(),
                 LastActivity,
                 type,
                 PositionTicks,
-                DateTime.UtcNow);
+                DateTime.UtcNow,
+                relativeSubtitleOffsetTicks);
         }
 
         /// <summary>

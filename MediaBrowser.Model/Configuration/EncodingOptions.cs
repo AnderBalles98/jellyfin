@@ -313,6 +313,13 @@ public class EncodingOptions
     public bool EnableSharedTranscodeJob { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether the server publishes a relative subtitle resync
+    /// offset with SyncPlay commands. Disabled by default; the client always keeps its own manual
+    /// subtitle offset and only adds this relative correction.
+    /// </summary>
+    public bool EnableSubtitleResync { get; set; }
+
+    /// <summary>
     /// Gets or sets the method used for audio seeking in HLS.
     /// </summary>
     [DefaultValue(HlsAudioSeekStrategy.TrimCopiedAudio)]

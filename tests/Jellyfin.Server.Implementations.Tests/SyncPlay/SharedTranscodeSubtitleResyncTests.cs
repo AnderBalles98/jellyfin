@@ -71,6 +71,38 @@ public class SharedTranscodeSubtitleResyncTests
         Assert.Equal(smallDrift, harness.Group.ClampSubtitleResyncTicks(smallDrift));
     }
 
+    [Fact]
+    public void SubtitleResync_FlagDisabled_DoesNotPublishOffset()
+    {
+        // While the EnableSubtitleResync feature flag is off (the default) the server must not
+        // publish any subtitle resync correction, so the command payload stays null.
+        var harness = new SyncPlayGroupHarness();
+        harness.Group.SetPlayQueue(new[] { harness.PlaylistItemId }, 0, TimeSpan.FromMinutes(10).Ticks);
+
+        Assert.False(harness.Group.EnableSubtitleResync);
+
+        var command = harness.Group.NewSyncPlayCommand(SendCommandType.Seek);
+        Assert.Null(command.RelativeSubtitleOffsetTicks);
+    }
+
+    [Fact]
+    public void SubtitleResync_FlagEnabled_PublishesClampedRelativeOffset()
+    {
+        // With the flag on, every SyncPlay command carries a relative correction that stays inside
+        // the tolerated drift window: it is never null and never exceeds MaxSubtitleResyncTicks.
+        var harness = new SyncPlayGroupHarness();
+        harness.Group.EnableSubtitleResync = true;
+        harness.Group.SetPlayQueue(new[] { harness.PlaylistItemId }, 0, TimeSpan.FromMinutes(10).Ticks);
+
+        var command = harness.Group.NewSyncPlayCommand(SendCommandType.Seek);
+
+        Assert.NotNull(command.RelativeSubtitleOffsetTicks);
+        Assert.InRange(
+            command.RelativeSubtitleOffsetTicks!.Value,
+            -harness.Group.MaxSubtitleResyncTicks,
+            harness.Group.MaxSubtitleResyncTicks);
+    }
+
     private sealed class SyncPlayGroupHarness
     {
         public SyncPlayGroupHarness()

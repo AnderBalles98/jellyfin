@@ -8,6 +8,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Controller.SyncPlay;
 using MediaBrowser.Controller.SyncPlay.Requests;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.SyncPlay;
 using Microsoft.Extensions.Logging;
 
@@ -109,6 +110,14 @@ namespace Emby.Server.Implementations.SyncPlay
         /// <value>The group-wait timeout.</value>
         internal long GroupWaitTimeout { get; init; } = Group.DefaultGroupWaitTimeout;
 
+        /// <summary>
+        /// Gets or sets whether new groups publish a relative subtitle resync offset with their
+        /// SyncPlay commands. Fixed from the <see cref="EncodingOptions.EnableSubtitleResync"/>
+        /// feature flag at startup; when null, groups keep the flag default (off).
+        /// </summary>
+        /// <value>The subtitle resync feature flag.</value>
+        internal bool? EnableSubtitleResync { get; init; }
+
         /// <inheritdoc />
         public void Dispose()
         {
@@ -141,7 +150,8 @@ namespace Emby.Server.Implementations.SyncPlay
 
                 var group = new Group(_loggerFactory, _userManager, _sessionManager, _libraryManager)
                 {
-                    GroupWaitTimeout = GroupWaitTimeout
+                    GroupWaitTimeout = GroupWaitTimeout,
+                    EnableSubtitleResync = EnableSubtitleResync ?? false
                 };
                 _groups[group.GroupId] = group;
                 UpdateGroupWaitTimer();
