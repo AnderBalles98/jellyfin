@@ -463,8 +463,9 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
         var directory = Path.GetDirectoryName(outputPath) ?? throw new ArgumentException($"Provided path ({outputPath}) is not valid.", nameof(outputPath));
         Directory.CreateDirectory(directory);
 
-        await AcquireResources(state, cancellationTokenSource).ConfigureAwait(false);
-
+        // Users without video transcoding permission may only receive streams that the client can
+        // decode as-is ("copy"). Block the job before opening input streams or starting ffmpeg so
+        // that no transcoding process is ever launched for them.
         if (state.VideoRequest is not null && !EncodingHelper.IsCopyCodec(state.OutputVideoCodec))
         {
             var user = userId.IsEmpty() ? null : _userManager.GetUserById(userId);
@@ -472,9 +473,13 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
             {
                 OnTranscodeFailedToStart(outputPath, transcodingJobType, state);
 
-                throw new ArgumentException("User does not have access to video transcoding.");
+                throw new UserVisibleException(
+                    BuildTranscodeBlockedMessage(state.OutputVideoCodec, state.VideoStream?.Codec)
+                    ?? "User does not have access to video transcoding.");
             }
         }
+
+        await AcquireResources(state, cancellationTokenSource).ConfigureAwait(false);
 
         ArgumentException.ThrowIfNullOrEmpty(_mediaEncoder.EncoderPath);
 
@@ -856,18 +861,53 @@ public sealed class TranscodeManager : ITranscodeManager, IDisposable
             return null;
         }
 
-        var codecName = outputVideoCodec.ToLowerInvariant() switch
-        {
-            "av1" => "AV1",
-            "hevc" or "h265" => "HEVC",
-            "h264" => "H.264",
-            _ => outputVideoCodec
-        };
+        var codecName = GetFriendlyCodecName(outputVideoCodec);
 
         return string.Format(
             CultureInfo.InvariantCulture,
             "The video encoder \"{0}\" ({1}) required for this transcode is not available in the configured ffmpeg build. Install an ffmpeg build that includes it, or play the media with a client that supports its original format.",
             videoEncoder,
+            codecName);
+    }
+
+    /// <summary>
+    /// Maps a video codec identifier to the display name used in user-facing messages.
+    /// Unknown identifiers are returned unchanged.
+    /// </summary>
+    /// <param name="codec">The video codec identifier, e.g. "hevc" or "av1".</param>
+    /// <returns>The human-readable codec name.</returns>
+    private static string GetFriendlyCodecName(string codec) => codec.ToLowerInvariant() switch
+    {
+        "av1" => "AV1",
+        "hevc" or "h265" => "HEVC",
+        "h264" => "H.264",
+        _ => codec
+    };
+
+    /// <summary>
+    /// Builds the message used when the user may not transcode video and the requested stream cannot
+    /// be delivered without re-encoding it, that is when the output video codec is not "copy".
+    /// Returns null when nothing needs to be blocked, that is when the output is a stream copy or no
+    /// output video codec was selected.
+    /// </summary>
+    /// <param name="outputVideoCodec">The output video codec selected for the job, e.g. "av1".</param>
+    /// <param name="videoCodec">The source video codec of the media, e.g. "hevc".</param>
+    /// <returns>The user-facing error message, or null when there is nothing to report.</returns>
+    internal static string? BuildTranscodeBlockedMessage(string? outputVideoCodec, string? videoCodec)
+    {
+        if (string.IsNullOrWhiteSpace(outputVideoCodec)
+            || EncodingHelper.IsCopyCodec(outputVideoCodec))
+        {
+            return null;
+        }
+
+        var codecName = string.IsNullOrWhiteSpace(videoCodec)
+            ? "a format that the client does not support"
+            : GetFriendlyCodecName(videoCodec);
+
+        return string.Format(
+            CultureInfo.InvariantCulture,
+            "This media cannot be played on this client: it is {0} and the client does not support that format, while transcoding is disabled for this user. Enable video transcoding for the user, install client support for {0}, or use a client that supports it.",
             codecName);
     }
 

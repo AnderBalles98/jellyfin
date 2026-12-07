@@ -7297,13 +7297,11 @@ namespace MediaBrowser.Controller.MediaEncoding
             }
             else
             {
-                var user = state.User;
-
-                // If the user doesn't have access to transcoding, then force stream copy, regardless of whether it will be compatible or not
-                if (user is not null && !user.HasPermission(PermissionKind.EnableVideoPlaybackTranscoding))
-                {
-                    state.OutputVideoCodec = "copy";
-                }
+                // Users without transcoding permission may only receive "copy" streams, but only when
+                // the client can decode the source as-is (CanStreamCopyVideo above returned false,
+                // so it cannot). Leaving the real target codec in OutputVideoCodec makes
+                // TranscodeManager.StartFfMpeg reject the job with a user-visible message instead of
+                // silently degrading to a stream the client cannot decode.
             }
 
             var preventHlsAudioCopy = state.TranscodingType is TranscodingJobType.Hls
